@@ -7,27 +7,33 @@ jobs:
   inspect-module-build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Sync Build Scripts & WLAN Targets Only
+      - name: Inspect Manifest, Build Scripts & WLAN Targets
         run: |
-          sudo apt-get update && sudo apt-get install -y git repo
+          sudo apt-get update && sudo apt-get install -y git repo python3
           mkdir -p "$HOME/work/kernel" && cd "$HOME/work/kernel"
           git config --global user.name "builder"
           git config --global user.email "builder@localhost"
           repo init -u https://github.com/OnePlusOSS/kernel_manifest.git -b oneplus/sm8750 -m oneplus_13_b.xml --depth=1
 
-          echo "=== 0. Manifest Projects ==="
-          repo list
+          echo "=== 1. Projects in oneplus_13_b.xml ==="
+          python3 -c '
+          import xml.etree.ElementTree as ET
+          tree = ET.parse(".repo/manifests/oneplus_13_b.xml")
+          for p in tree.getroot().findall(".//project"):
+              print(p.attrib.get("path") or p.attrib.get("name"))
+          '
 
-          repo sync -c -j4 kernel_platform vendor/qcom/opensource/wlan/qcacld-3.0
+          echo "=== 2. Sync Build & WLAN Projects ==="
+          repo sync -c -j4 kernel_platform vendor/qcom/opensource/wlan/qcacld-3.0 vendor/qcom/opensource/wlan/qca-wifi-host-cmn || true
 
-          echo "=== 1. Scripts in kernel_platform/oplus/build ==="
-          ls -la kernel_platform/oplus/build/
+          echo "=== 3. Build Scripts in kernel_platform/oplus/build ==="
+          ls -la kernel_platform/oplus/build/ 2>/dev/null || find . -maxdepth 4 -iname "*oplus*build*"
 
-          echo "=== 2. oplus_build_kernel.sh ==="
-          cat kernel_platform/oplus/build/oplus_build_kernel.sh
+          echo "=== 4. oplus_build_kernel.sh & Module Build Scripts ==="
+          cat kernel_platform/oplus/build/oplus_build_kernel.sh 2>/dev/null || true
+          for f in kernel_platform/oplus/build/*module* kernel_platform/oplus/build/*ko* kernel_platform/oplus/build/*dlkm*; do
+            [ -f "$f" ] && echo "--- $f ---" && cat "$f"
+          done
 
-          echo "=== 3. oplus_build_module.sh (if present) ==="
-          cat kernel_platform/oplus/build/oplus_build_module.sh 2>/dev/null || true
-
-          echo "=== 4. qcacld-3.0 BUILD.bazel / Kbuild peach_v2 targets ==="
-          grep -rn -C 3 "peach_v2" vendor/qcom/opensource/wlan/qcacld-3.0/ | head -n 40
+          echo "=== 5. qcacld-3.0 peach_v2 Targets ==="
+          grep -rn -C 3 "peach_v2" vendor/qcom/opensource/wlan/qcacld-3.0/ 2>/dev/null | head -n 40
