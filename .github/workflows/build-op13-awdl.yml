@@ -76,18 +76,30 @@ jobs:
       - name: Apply AWDL Patches to WLAN Driver
         run: |
           cd "$HOME/work/kernel"
-          WLAN_ROOT=$(find kernel_platform -maxdepth 5 -type d -name "qcacld-3.0" | head -n 1 | xargs dirname)
+          QCACLD_DIR=$(find . -type d -name "qcacld-3.0" | head -n 1)
+          if [ -z "$QCACLD_DIR" ]; then
+            echo "ERROR: qcacld-3.0 directory not found! Listing top directories:"
+            find . -maxdepth 4 -type d
+            exit 1
+          fi
+          WLAN_ROOT=$(dirname "$QCACLD_DIR")
           echo "Found WLAN root at: $WLAN_ROOT"
 
           for PATCH in $(find "$HOME/work/awdl" -name "*.patch" | sort); do
-            echo "=== Checking $PATCH ==="
-            for TARGET_DIR in "$WLAN_ROOT/qcacld-3.0" "$WLAN_ROOT/qca-wifi-host-cmn" "$WLAN_ROOT/fw-api" "kernel_platform/common" "kernel_platform/msm-kernel"; do
+            echo "=== Checking $(basename "$PATCH") ==="
+            APPLIED=0
+            for TARGET_DIR in "$WLAN_ROOT/qcacld-3.0" "$WLAN_ROOT/qca-wifi-host-cmn" "$WLAN_ROOT/fw-api" "kernel_platform/common" "kernel_platform/msm-kernel" "common"; do
               if [ -d "$TARGET_DIR" ] && git -C "$TARGET_DIR" apply --check "$PATCH" 2>/dev/null; then
                 echo "Applying $(basename "$PATCH") to $TARGET_DIR"
                 git -C "$TARGET_DIR" apply "$PATCH"
+                APPLIED=1
                 break
               fi
             done
+            if [ "$APPLIED" -eq 0 ]; then
+              echo "WARNING: Patch $(basename "$PATCH") did not apply cleanly to any target directory (checking 3-way / reject):"
+              git -C "$WLAN_ROOT/qcacld-3.0" apply --stat "$PATCH" || true
+            fi
           done
 
       - name: Set Custom LOCALVERSION (If Provided)
