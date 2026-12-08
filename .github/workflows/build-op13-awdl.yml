@@ -1,39 +1,108 @@
-name: Check OP13 WLAN Module Build Target
+name: Build OnePlus 13 AWDL WLAN Module
 
 on:
   workflow_dispatch:
+    inputs:
+      manifest_file:
+        description: "Manifest file"
+        required: true
+        default: "oneplus_13_b.xml"
+        type: string
+      patch_repo:
+        description: "AWDL patch repo"
+        required: true
+        default: "Th0rgal/qualcomm-airdrop"
+        type: string
+      localversion_override:
+        description: "LOCALVERSION suffix"
+        required: true
+        default: "-android15-8-o-4k"
+        type: string
 
 jobs:
-  inspect-module-build:
+  build-wlan-ko:
     runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
     steps:
-      - name: Inspect Manifest, Build Scripts & WLAN Targets
+      - name: One-Shot Sync, Patch, Build & Package
         run: |
-          sudo apt-get update && sudo apt-get install -y git repo python3
-          mkdir -p "$HOME/work/kernel" && cd "$HOME/work/kernel"
+          set -e
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache
+          sudo docker system prune -af || true
+          sudo apt-get update && sudo apt-get install -y git repo python3 python-is-python3 bc bison flex libssl-dev libelf-dev ccache curl rsync zip unzip cpio kmod
+
+          mkdir -p "$HOME/work/kernel" "$HOME/work/awdl" "$HOME/work/out_ko" "$HOME/work/ksu_mod"
+          git clone --depth=1 "https://github.com/${{ github.event.inputs.patch_repo }}.git" "$HOME/work/awdl"
+
+          cd "$HOME/work/kernel"
           git config --global user.name "builder"
           git config --global user.email "builder@localhost"
-          repo init -u https://github.com/OnePlusOSS/kernel_manifest.git -b oneplus/sm8750 -m oneplus_13_b.xml --depth=1
+          git config --global color.ui false
+          repo init -u https://github.com/OnePlusOSS/kernel_manifest.git -b oneplus/sm8750 -m "${{ github.event.inputs.manifest_file }}" --depth=1
+          repo sync -c --force-sync --no-clone-bundle --no-tags -j"$(nproc)"
 
-          echo "=== 1. Projects in oneplus_13_b.xml ==="
-          python3 -c '
-          import xml.etree.ElementTree as ET
-          tree = ET.parse(".repo/manifests/oneplus_13_b.xml")
-          for p in tree.getroot().findall(".//project"):
-              print(p.attrib.get("path") or p.attrib.get("name"))
-          '
+          BUILD_SH=$(find . -maxdepth 5 -iname "*oplus*build*.sh" | head -n 1)
+          [ -z "$BUILD_SH" ] && { echo "No oplus build script found"; exit 1; }
+          echo "Using build script: $BUILD_SH"
 
-          echo "=== 2. Sync Build & WLAN Projects ==="
-          repo sync -c -j4 kernel_platform vendor/qcom/opensource/wlan/qcacld-3.0 vendor/qcom/opensource/wlan/qca-wifi-host-cmn || true
+          QCACLD_DIR=$(find . -type d -name "qcacld-3.0" | head -n 1)
+          if [ -n "$QCACLD_DIR" ]; then
+            WLAN_ROOT=$(dirname "$QCACLD_DIR")
+            P1=$(find "$HOME/work/awdl" -name "0001-*.patch" | head -n 1)
+            P2=$(find "$HOME/work/awdl" -name "0002-*.patch" | head -n 1)
+            [ -n "$P1" ] && git -C "$WLAN_ROOT/qcacld-3.0" apply --verbose "$P1"
+            [ -n "$P2" ] && [ -d "$WLAN_ROOT/qca-wifi-host-cmn" ] && git -C "$WLAN_ROOT/qca-wifi-host-cmn" apply --verbose "$P2"
+          else
+            echo "WARNING: qcacld-3.0 not in manifest; building base kernel/modules without WLAN patches"
+          fi
 
-          echo "=== 3. Build Scripts in kernel_platform/oplus/build ==="
-          ls -la kernel_platform/oplus/build/ 2>/dev/null || find . -maxdepth 4 -iname "*oplus*build*"
+          if [ -n "${{ github.event.inputs.localversion_override }}" ]; then
+            for CFG in $(find . -name "*gki_defconfig" -o -name "*sun*defconfig"); do
+              sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="${{ github.event.inputs.localversion_override }}"/' "$CFG" || true
+            done
+          fi
 
-          echo "=== 4. oplus_build_kernel.sh & Module Build Scripts ==="
-          cat kernel_platform/oplus/build/oplus_build_kernel.sh 2>/dev/null || true
-          for f in kernel_platform/oplus/build/*module* kernel_platform/oplus/build/*ko* kernel_platform/oplus/build/*dlkm*; do
-            [ -f "$f" ] && echo "--- $f ---" && cat "$f"
+          chmod +x "$BUILD_SH"
+          "$BUILD_SH" sun perf
+
+          STRIP_BIN=$(find -L . -name "llvm-strip" | head -n 1)
+          find -L . -name "qca_cld3*.ko" | while read -r KO; do
+            BASE=$(basename "$KO")
+            if [ ! -f "$HOME/work/out_ko/$BASE" ]; then
+              "$STRIP_BIN" --strip-debug "$KO" -o "$HOME/work/out_ko/$BASE"
+              cp "$HOME/work/out_ko/$BASE" "$HOME/work/ksu_mod/$BASE"
+              modinfo "$HOME/work/out_ko/$BASE" | grep -E "filename|vermagic|depends"
+            fi
           done
 
-          echo "=== 5. qcacld-3.0 peach_v2 Targets ==="
-          grep -rn -C 3 "peach_v2" vendor/qcom/opensource/wlan/qcacld-3.0/ 2>/dev/null | head -n 40
+          cat << 'EOF' > "$HOME/work/ksu_mod/module.prop"
+          id=op13_awdl_wlan
+          name=OnePlus 13 AWDL WLAN
+          version=v1.0
+          versionCode=1
+          author=github-actions
+          description=OnePlus 13 WLAN / AWDL module
+          EOF
+
+          cat << 'EOF' > "$HOME/work/ksu_mod/post-fs-data.sh"
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          for KO in "$MODDIR"/qca_cld3*.ko; do
+            [ -f "$KO" ] || continue
+            NAME=$(basename "$KO")
+            for DIR in /vendor_dlkm/lib/modules /vendor/lib/modules; do
+              [ -f "$DIR/$NAME" ] && mount --bind "$KO" "$DIR/$NAME"
+            done
+          done
+          EOF
+          chmod 755 "$HOME/work/ksu_mod/post-fs-data.sh"
+
+          (cd "$HOME/work/ksu_mod" && zip -r "$HOME/work/out_ko/op13_awdl_wlan_ksu.zip" .)
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: op13-awdl-wlan
+          path: ~/work/out_ko/*
+          retention-days: 14
