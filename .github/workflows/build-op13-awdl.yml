@@ -14,7 +14,11 @@ jobs:
           git config --global user.name "builder"
           git config --global user.email "builder@localhost"
           repo init -u https://github.com/OnePlusOSS/kernel_manifest.git -b oneplus/sm8750 -m oneplus_13_b.xml --depth=1
-          repo sync -c -j4 kernel_platform/oplus/build vendor/qcom/opensource/wlan/qcacld-3.0
+
+          echo "=== 0. Manifest Projects ==="
+          repo list
+
+          repo sync -c -j4 kernel_platform vendor/qcom/opensource/wlan/qcacld-3.0
 
           echo "=== 1. Scripts in kernel_platform/oplus/build ==="
           ls -la kernel_platform/oplus/build/
