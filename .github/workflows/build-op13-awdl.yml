@@ -1,164 +1,29 @@
-name: Build OnePlus 13 AWDL WLAN Module
+name: Check OP13 WLAN Module Build Target
 
 on:
   workflow_dispatch:
-    inputs:
-      manifest_file:
-        description: "OnePlusOSS manifest (oneplus_13_b.xml = A16/6.6.118+, oneplus_13.xml = CN, oneplus_13_global.xml = GLO/IN)"
-        required: true
-        default: "oneplus_13_b.xml"
-        type: choice
-        options:
-          - oneplus_13_b.xml
-          - oneplus_13.xml
-          - oneplus_13_global.xml
-      patch_repo:
-        description: "AWDL patch source repo (Th0rgal/qualcomm-airdrop or DarkXonline/qualcomm-airdrop)"
-        required: true
-        default: "Th0rgal/qualcomm-airdrop"
-        type: string
-      localversion_override:
-        description: "Optional exact LOCALVERSION suffix from your phone's uname -r (leave blank for default)"
-        required: false
-        default: ""
-        type: string
 
 jobs:
-  build-wlan-ko:
+  inspect-module-build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
-
     steps:
-      - name: Free Runner Disk Space
+      - name: Sync Build Scripts & WLAN Targets Only
         run: |
-          df -h
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /opt/ghc \
-            /usr/local/share/boost \
-            /usr/local/lib/android \
-            /usr/local/.ghcup \
-            /usr/share/swift \
-            /opt/hostedtoolcache
-          sudo docker system prune -af || true
-          sudo apt-get clean
-          df -h
-
-      - name: Install Build Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            git repo python3 python-is-python3 bc bison flex \
-            libssl-dev libelf-dev ccache curl rsync zip unzip cpio kmod
-
-      - name: Clone AWDL Patches
-        run: |
-          mkdir -p "$HOME/work"
-          git clone --depth=1 "https://github.com/${{ github.event.inputs.patch_repo }}.git" "$HOME/work/awdl"
-          ls -la "$HOME/work/awdl"
-          find "$HOME/work/awdl" -maxdepth 3 -name "*.patch"
-
-      - name: Sync OnePlus SM8750 Kernel Source
-        run: |
-          mkdir -p "$HOME/work/kernel"
-          cd "$HOME/work/kernel"
+          sudo apt-get update && sudo apt-get install -y git repo
+          mkdir -p "$HOME/work/kernel" && cd "$HOME/work/kernel"
           git config --global user.name "builder"
           git config --global user.email "builder@localhost"
-          git config --global color.ui false
-          repo init \
-            -u https://github.com/OnePlusOSS/kernel_manifest.git \
-            -b oneplus/sm8750 \
-            -m "${{ github.event.inputs.manifest_file }}" \
-            --depth=1
-          repo sync -c --force-sync --no-clone-bundle --no-tags -j"$(nproc)"
-          df -h
+          repo init -u https://github.com/OnePlusOSS/kernel_manifest.git -b oneplus/sm8750 -m oneplus_13_b.xml --depth=1
+          repo sync -c -j4 kernel_platform/oplus/build vendor/qcom/opensource/wlan/qcacld-3.0
 
-      - name: Apply AWDL Patches to WLAN Driver
-        run: |
-          cd "$HOME/work/kernel"
-          QCACLD_DIR=$(find . -type d -name "qcacld-3.0" | head -n 1)
-          if [ -z "$QCACLD_DIR" ]; then
-            echo "ERROR: qcacld-3.0 directory not found! Listing top directories:"
-            find . -maxdepth 4 -type d
-            exit 1
-          fi
-          WLAN_ROOT=$(dirname "$QCACLD_DIR")
-          echo "Found WLAN root at: $WLAN_ROOT"
+          echo "=== 1. Scripts in kernel_platform/oplus/build ==="
+          ls -la kernel_platform/oplus/build/
 
-          for PATCH in $(find "$HOME/work/awdl" -name "*.patch" | sort); do
-            echo "=== Checking $(basename "$PATCH") ==="
-            APPLIED=0
-            for TARGET_DIR in "$WLAN_ROOT/qcacld-3.0" "$WLAN_ROOT/qca-wifi-host-cmn" "$WLAN_ROOT/fw-api" "kernel_platform/common" "kernel_platform/msm-kernel" "common"; do
-              if [ -d "$TARGET_DIR" ] && git -C "$TARGET_DIR" apply --check "$PATCH" 2>/dev/null; then
-                echo "Applying $(basename "$PATCH") to $TARGET_DIR"
-                git -C "$TARGET_DIR" apply "$PATCH"
-                APPLIED=1
-                break
-              fi
-            done
-            if [ "$APPLIED" -eq 0 ]; then
-              echo "WARNING: Patch $(basename "$PATCH") did not apply cleanly to any target directory (checking 3-way / reject):"
-              git -C "$WLAN_ROOT/qcacld-3.0" apply --stat "$PATCH" || true
-            fi
-          done
+          echo "=== 2. oplus_build_kernel.sh ==="
+          cat kernel_platform/oplus/build/oplus_build_kernel.sh
 
-      - name: Set Custom LOCALVERSION (If Provided)
-        if: ${{ github.event.inputs.localversion_override != '' }}
-        run: |
-          cd "$HOME/work/kernel"
-          for CFG in $(find kernel_platform -name "*gki_defconfig" -o -name "*sun*defconfig"); do
-            sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="${{ github.event.inputs.localversion_override }}"/' "$CFG" || true
-          done
+          echo "=== 3. oplus_build_module.sh (if present) ==="
+          cat kernel_platform/oplus/build/oplus_build_module.sh 2>/dev/null || true
 
-      - name: Compile SM8750 Kernel & WLAN Modules
-        run: |
-          cd "$HOME/work/kernel"
-          ./kernel_platform/oplus/build/oplus_build_kernel.sh sun perf
-
-      - name: Strip Modules & Package KernelSU Zip
-        run: |
-          cd "$HOME/work/kernel"
-          STRIP_BIN=$(find kernel_platform/prebuilts/clang/ -name "llvm-strip" | head -n 1)
-          mkdir -p "$HOME/work/out_ko" "$HOME/work/ksu_mod"
-
-          find out/ -name "qca_cld3*.ko" | while read -r KO; do
-            BASE=$(basename "$KO")
-            echo "Stripping $BASE..."
-            "$STRIP_BIN" --strip-debug "$KO" -o "$HOME/work/out_ko/$BASE"
-            cp "$HOME/work/out_ko/$BASE" "$HOME/work/ksu_mod/$BASE"
-            modinfo "$HOME/work/out_ko/$BASE" | grep -E "filename|vermagic|depends"
-          done
-
-          cat << 'EOF' > "$HOME/work/ksu_mod/module.prop"
-          id=op13_awdl_wlan
-          name=OnePlus 13 AWDL WLAN
-          version=v1.0
-          versionCode=1
-          author=github-actions
-          description=Patched qca_cld3 WLAN module for AWDL / AirDrop on OnePlus 13
-          EOF
-
-          cat << 'EOF' > "$HOME/work/ksu_mod/post-fs-data.sh"
-          #!/system/bin/sh
-          MODDIR=${0%/*}
-          for KO in "$MODDIR"/qca_cld3*.ko; do
-            [ -f "$KO" ] || continue
-            NAME=$(basename "$KO")
-            for DIR in /vendor_dlkm/lib/modules /vendor/lib/modules; do
-              if [ -f "$DIR/$NAME" ]; then
-                mount --bind "$KO" "$DIR/$NAME"
-              fi
-            done
-          done
-          EOF
-          chmod 755 "$HOME/work/ksu_mod/post-fs-data.sh"
-
-          cd "$HOME/work/ksu_mod"
-          zip -r "$HOME/work/out_ko/op13_awdl_wlan_ksu.zip" .
-
-      - name: Upload KernelSU Module & Stripped .ko
-        uses: actions/upload-artifact@v4
-        with:
-          name: op13-awdl-wlan
-          path: ~/work/out_ko/*
-          retention-days: 14
+          echo "=== 4. qcacld-3.0 BUILD.bazel / Kbuild peach_v2 targets ==="
+          grep -rn -C 3 "peach_v2" vendor/qcom/opensource/wlan/qcacld-3.0/ | head -n 40
