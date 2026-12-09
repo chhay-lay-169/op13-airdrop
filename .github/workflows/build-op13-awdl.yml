@@ -1,29 +1,29 @@
-name: Inspect SM8750_B Structure
+name: Inspect Root Modules Repo
 
 on:
   workflow_dispatch:
 
 jobs:
-  inspect:
+  inspect-root:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect Manifest & Kernel Repos
+      - name: Inspect Root Directory & Build Scripts
         run: |
           sudo apt-get update && sudo apt-get install -y git repo
           mkdir -p "$HOME/work/kernel" && cd "$HOME/work/kernel"
           git config --global user.name "builder"
           git config --global user.email "builder@localhost"
           repo init -u https://github.com/OnePlusOSS/kernel_manifest.git -b oneplus/sm8750 -m oneplus_13_b.xml --depth=1
+          repo sync -c -j4
 
-          echo "=== All projects in oneplus_13_b.xml ==="
-          grep "<project " .repo/manifests/oneplus_13_b.xml
+          echo "=== Top-level directories ==="
+          ls -la
 
-          echo "=== Other manifests matching 13 or sm8750 ==="
-          ls -la .repo/manifests/ | grep -iE "13|sm8750|sun" || true
+          echo "=== Oplus build files ==="
+          find . -maxdepth 3 -iname "*oplus*" 2>/dev/null || true
+          cat oplus/build/oplus_build_kernel.sh 2>/dev/null || true
+          cat oplus/build/oplus_build_module.sh 2>/dev/null || true
 
-          echo "=== Sync msm-kernel & common only ==="
-          repo sync -c -j4 kernel_platform/common kernel_platform/msm-kernel
-
-          echo "=== Search for oplus scripts & wlan/qcacld inside synced tree ==="
-          find kernel_platform -maxdepth 4 -iname "*oplus*" -o -iname "*wlan*" -o -iname "*qcacld*" 2>/dev/null || true
-          ls -la kernel_platform/msm-kernel/
+          echo "=== WLAN / qcacld directories & peach_v2 targets ==="
+          find . -maxdepth 4 -iname "*wlan*" -o -iname "*qcacld*" 2>/dev/null || true
+          grep -rn -C 3 "peach_v2" . --include="BUILD.bazel" --include="Makefile" --include="*.bzl" 2>/dev/null | head -n 40 || true
