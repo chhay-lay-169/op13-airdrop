@@ -1,10 +1,10 @@
-name: Build OnePlus 13 AWDL WLAN Module
+name: Build OnePlus 13 AWDL WLAN Module (5.2.1.119O)
 
 on:
   workflow_dispatch:
     inputs:
       manifest_file:
-        description: "OnePlusOSS manifest"
+        description: "OnePlusOSS manifest (6.6.118 = oneplus_13_b.xml)"
         required: true
         default: "oneplus_13_b.xml"
         type: choice
@@ -13,14 +13,19 @@ on:
           - oneplus_13.xml
           - oneplus_13_global.xml
       patch_repo:
-        description: "AWDL patch source repo"
+        description: "AWDL patch repo (DarkXonline has 5.2.1.119O)"
         required: true
-        default: "Th0rgal/qualcomm-airdrop"
+        default: "DarkXonline/qualcomm-airdrop"
         type: string
-      localversion_override:
-        description: "Exact LOCALVERSION suffix from modinfo vermagic"
+      patch_0001_rel:
+        description: "Relative path to qcacld-3.0 0001 patch"
         required: true
-        default: "-android15-8-o-4k"
+        default: "patches/0001-qcacld-3.0-sm8750-concurrent-awdl.patch"
+        type: string
+      patch_0002_rel:
+        description: "Relative path to qca-wifi-host-cmn 0002 patch"
+        required: true
+        default: "patches/dada/0002-qca-wifi-host-cmn-peach-awdl-mon-coexist-5.2.1.119O.patch"
         type: string
 
 jobs:
@@ -48,122 +53,116 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             git repo python3 python-is-python3 bc bison flex \
-            libssl-dev libelf-dev ccache curl rsync zip unzip cpio kmod
+            libssl-dev libelf-dev curl rsync zip unzip cpio kmod
 
       - name: Clone AWDL Patches
         run: |
           mkdir -p "$HOME/work"
           git clone --depth=1 "https://github.com/${{ github.event.inputs.patch_repo }}.git" "$HOME/work/awdl"
-          ls -la "$HOME/work/awdl"
+          ls -la "$HOME/work/awdl/patches"
 
-      - name: Sync Kernel & Find peach_v2 Module Targets
+      - name: Sync OnePlusOSS Kernel Tree (Partial Clone)
         run: |
           mkdir -p "$HOME/work/kernel"
           cd "$HOME/work/kernel"
           git config --global user.name "builder"
           git config --global user.email "builder@localhost"
           git config --global color.ui false
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.version
+          export GIT_CONFIG_VALUE_0=HTTP/1.1
+
           repo init \
             -u https://github.com/OnePlusOSS/kernel_manifest.git \
             -b oneplus/sm8750 \
             -m "${{ github.event.inputs.manifest_file }}" \
-            --depth=1
-          repo sync -c --force-sync --no-clone-bundle --no-tags -j"$(nproc)"
+            --depth=1 --partial-clone --clone-filter=blob:limit=1m
+          repo sync -c --force-sync --no-clone-bundle --no-tags -j4 --fail-fast
+          df -h
 
-          echo "=== Matching peach_v2 build files ==="
-          grep -rn "peach_v2" vendor/qcom/opensource/wlan/ || true
-
-      - name: Apply AWDL Patches
+      - name: Apply 5.2.1.119O AWDL Patches
         run: |
           cd "$HOME/work/kernel"
           WLAN_ROOT="./vendor/qcom/opensource/wlan"
+          P1="$HOME/work/awdl/${{ github.event.inputs.patch_0001_rel }}"
+          P2="$HOME/work/awdl/${{ github.event.inputs.patch_0002_rel }}"
 
-          P1=$(find "$HOME/work/awdl" -name "0001-*.patch" | head -n 1)
-          P2=$(find "$HOME/work/awdl" -name "0002-*.patch" | head -n 1)
+          [ -f "$P1" ] || { echo "Missing patch 1: $P1"; exit 1; }
+          [ -f "$P2" ] || { echo "Missing patch 2: $P2"; exit 1; }
 
-          [ -n "$P1" ] && git -C "$WLAN_ROOT/qcacld-3.0" apply --verbose "$P1"
-          [ -n "$P2" ] && git -C "$WLAN_ROOT/qca-wifi-host-cmn" apply --verbose "$P2"
-
-      - name: Set Custom LOCALVERSION
-        if: ${{ github.event.inputs.localversion_override != '' }}
-        run: |
-          cd "$HOME/work/kernel"
-          for CFG in $(find . -name "*gki_defconfig" -o -name "*sun*defconfig"); do
-            sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="${{ github.event.inputs.localversion_override }}"/' "$CFG" || true
-          done
-
-      - name: Compile Kernel & WLAN Modules
-        run: |
-          cd "$HOME/work/kernel"
-          ./kernel_platform/oplus/build/oplus_build_kernel.sh sun perf
-
-          if [ -f "kernel_platform/build_with_bazel.py" ]; then
-            BAZEL_TGT=$(grep -rn "peach_v2" vendor/qcom/opensource/wlan/ 2>/dev/null | grep -oE "//[^:\"]+:[^\"[:space:]]+" | head -n 1 || true)
-            if [ -n "$BAZEL_TGT" ]; then
-              echo "Building Bazel target: $BAZEL_TGT"
-              (cd kernel_platform && ./build_with_bazel.py build "$BAZEL_TGT")
-            fi
-          fi
-
-          find -L . -name "qca_cld3*.ko"
-
-      - name: Strip Modules, Verify Vermagic & Package KernelSU Zip
-        run: |
-          cd "$HOME/work/kernel"
-          STRIP_BIN=$(find -L . -name "llvm-strip" | head -n 1)
-          mkdir -p "$HOME/work/out_ko" "$HOME/work/ksu_mod"
-
-          find -L . -name "qca_cld3*.ko" | while read -r KO; do
-            BASE=$(basename "$KO")
-            if [ ! -f "$HOME/work/out_ko/$BASE" ]; then
-              "$STRIP_BIN" --strip-debug "$KO" -o "$HOME/work/out_ko/$BASE"
-              cp "$HOME/work/out_ko/$BASE" "$HOME/work/ksu_mod/$BASE"
-              modinfo "$HOME/work/out_ko/$BASE" | grep -E "filename|vermagic|depends"
-            fi
-          done
-
-          if [ ! -f "$HOME/work/ksu_mod/qca_cld3_peach_v2.ko" ]; then
-            echo "ERROR: qca_cld3_peach_v2.ko was NOT built!"
+          if ! git -C "$WLAN_ROOT/qcacld-3.0" apply --verbose --whitespace=fix "$P1"; then
+            echo "=== Patch 1 failed; trying with --reject to show exact conflicts ==="
+            git -C "$WLAN_ROOT/qcacld-3.0" apply --reject --whitespace=fix "$P1" || true
+            find "$WLAN_ROOT/qcacld-3.0" -name "*.rej" -exec head -n 60 {} +
             exit 1
           fi
 
-          ACTUAL_VM=$(modinfo -F vermagic "$HOME/work/ksu_mod/qca_cld3_peach_v2.ko")
-          echo "Compiled vermagic: $ACTUAL_VM"
-          if [[ "$ACTUAL_VM" != *"${{ github.event.inputs.localversion_override }}"* ]]; then
-            echo "ERROR: vermagic mismatch! Expected '${{ github.event.inputs.localversion_override }}' inside '$ACTUAL_VM'"
+          if ! git -C "$WLAN_ROOT/qca-wifi-host-cmn" apply --verbose --whitespace=fix "$P2"; then
+            echo "=== Patch 2 failed; trying with --reject to show exact conflicts ==="
+            git -C "$WLAN_ROOT/qca-wifi-host-cmn" apply --reject --whitespace=fix "$P2" || true
+            find "$WLAN_ROOT/qca-wifi-host-cmn" -name "*.rej" -exec head -n 60 {} +
             exit 1
           fi
 
-          cat << 'EOF' > "$HOME/work/ksu_mod/module.prop"
-          id=op13_awdl_wlan
-          name=OnePlus 13 AWDL WLAN
-          version=v1.0
-          versionCode=1
-          author=github-actions
-          description=Patched qca_cld3_peach_v2.ko for AWDL / AirDrop on OnePlus 13
-          EOF
+      - name: Build sun_perf_peach-v2 WLAN Module via Bazel
+        run: |
+          cd "$HOME/work/kernel"
+          mkdir -p "$HOME/work/dist_wlan"
 
-          cat << 'EOF' > "$HOME/work/ksu_mod/post-fs-data.sh"
+          # Keep Bazel JVM + RAM within GitHub runner limits
+          printf '%s\n' 'startup --host_jvm_args=-Xmx3g' > kernel_platform/.bazelrc
+
+          # Ensure python symlink if Bazel expects python in prebuilts
+          mkdir -p "$HOME/work/bin"
+          ln -sf "$HOME/work/kernel/kernel_platform/prebuilts/build-tools/path/linux-x86/python3" "$HOME/work/bin/python"
+          export PATH="$HOME/work/bin:$PATH"
+
+          cd kernel_platform
+          ./tools/bazel run \
+            --jobs=2 --make_jobs=2 --local_ram_resources=6144 \
+            --//msm-kernel:skip_abi=true --//msm-kernel:skip_abl=true \
+            --config=stamp --user_kmi_symbol_lists=//msm-kernel:android/abi_gki_aarch64_qcom \
+            --incompatible_sandbox_hermetic_tmp=false --nozstd_dwarf_compression \
+            //vendor/qcom/opensource/wlan/qcacld-3.0:sun_perf_peach-v2_modules_dist \
+            -- --dist_dir="$HOME/work/dist_wlan"
+
+          ls -lh "$HOME/work/dist_wlan"
+
+      - name: Strip Module, Inspect Vermagic & Package RAM-Safe Test Bundle
+        run: |
+          cd "$HOME/work/kernel"
+          STRIP_BIN=$(find -L kernel_platform -name "llvm-strip" | head -n 1)
+          KO_SRC=$(find "$HOME/work/dist_wlan" -name "qca_cld3_peach_v2.ko" | head -n 1)
+          [ -n "$KO_SRC" ] || { echo "ERROR: qca_cld3_peach_v2.ko not found in dist_wlan"; exit 1; }
+
+          mkdir -p "$HOME/work/out_ko"
+          "$STRIP_BIN" --strip-debug "$KO_SRC" -o "$HOME/work/out_ko/qca_cld3_peach_v2-awdl.ko"
+
+          echo "=== Built module info ==="
+          modinfo "$HOME/work/out_ko/qca_cld3_peach_v2-awdl.ko" | grep -E "filename|vermagic|depends|version"
+
+          # Create a RAM-only test loader (never modifies /vendor or boot)
+          cat << 'EOF' > "$HOME/work/out_ko/test_load_ram.sh"
           #!/system/bin/sh
-          MODDIR=${0%/*}
-          for KO in "$MODDIR"/qca_cld3*.ko; do
-            [ -f "$KO" ] || continue
-            NAME=$(basename "$KO")
-            for DIR in /vendor_dlkm/lib/modules /vendor/lib/modules; do
-              if [ -f "$DIR/$NAME" ]; then
-                mount --bind "$KO" "$DIR/$NAME"
-              fi
-            done
-          done
+          # Run as root (su) from /data/local/tmp/
+          set -e
+          KO="/data/local/tmp/qca_cld3_peach_v2-awdl.ko"
+          svc wifi disable
+          sleep 2
+          stop vendor.wifi_hal_legacy || true
+          rmmod qca_cld3_peach_v2 || true
+          insmod "$KO"
+          start vendor.wifi_hal_legacy || true
+          svc wifi enable
+          echo "Loaded successfully! Reboot anytime to restore stock Wi-Fi."
           EOF
-          chmod 755 "$HOME/work/ksu_mod/post-fs-data.sh"
+          # Strip the 10-space YAML indent from heredoc
+          sed -i 's/^          //' "$HOME/work/out_ko/test_load_ram.sh"
+          chmod 755 "$HOME/work/out_ko/test_load_ram.sh"
 
-          cd "$HOME/work/ksu_mod"
-          zip -r "$HOME/work/out_ko/op13_awdl_wlan_ksu.zip" .
-
-      - name: Upload KernelSU Module & Stripped .ko
+      - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: op13-awdl-wlan
+          name: op13-awdl-wlan-5.2.1.119O
           path: ~/work/out_ko/*
           retention-days: 14
